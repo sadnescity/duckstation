@@ -704,6 +704,8 @@ void Settings::Serialize(SettingsAccessor& intf)
 
   BOOL_SETTING(enable_gdb_server, DEBUG_SECTION_NAME, "EnableGDBServer", false, SettingFlags::NoCopy);
   INT_SETTING(gdb_server_port, DEBUG_SECTION_NAME, "GDBServerPort", DEFAULT_GDB_SERVER_PORT, SettingFlags::NoCopy);
+  BOOL_SETTING(enable_mcp_server, DEBUG_SECTION_NAME, "EnableMCPServer", false, SettingFlags::NoCopy);
+  INT_SETTING(mcp_server_port, DEBUG_SECTION_NAME, "MCPServerPort", DEFAULT_MCP_SERVER_PORT, SettingFlags::NoCopy);
 
   ENUM_SETTING(sio_link_mode, SIO_SECTION_NAME, "LinkMode", DEFAULT_SIO_LINK_MODE, &ParseSIOLinkModeName,
                SettingFlags::NoCopy);
@@ -1051,6 +1053,7 @@ void Settings::ApplySettingRestrictions()
     }
 
     enable_gdb_server = false;
+    enable_mcp_server = false;
 
     gpu_show_vram = false;
     gpu_dump_cpu_to_vram_copies = false;

@@ -29,6 +29,10 @@ add_library(common
   gsvector_nosimd.h
   gsvector_sse.h
   intrin.h
+  json_reader.cpp
+  json_reader.h
+  json_string_writer.cpp
+  json_string_writer.h
   json_writer.cpp
   json_writer.h
   hash_combine.h

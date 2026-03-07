@@ -69,6 +69,7 @@
     <ClCompile Include="jogcon.cpp" />
     <ClCompile Include="justifier.cpp" />
     <ClCompile Include="lightgun_controller.cpp" />
+    <ClCompile Include="mcp_server.cpp" />
     <ClCompile Include="mdec.cpp" />
     <ClCompile Include="memory_card.cpp" />
     <ClCompile Include="memory_card_image.cpp" />
@@ -166,6 +167,7 @@
     <ClInclude Include="jogcon.h" />
     <ClInclude Include="justifier.h" />
     <ClInclude Include="lightgun_controller.h" />
+    <ClInclude Include="mcp_server.h" />
     <ClInclude Include="mdec.h" />
     <ClInclude Include="memory_card.h" />
     <ClInclude Include="memory_card_image.h" />

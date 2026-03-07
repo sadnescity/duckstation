@@ -216,6 +216,10 @@ void DebuggingSettingsWidget::addTweakOptions()
                         "EnableGDBServer", false);
   addIntRangeTweakOption(m_dialog, m_ui.tweakOptionTable, tr("GDB Server Port"), Settings::DEBUG_SECTION_NAME,
                          "GDBServerPort", 1, 65535, Settings::DEFAULT_GDB_SERVER_PORT);
+  addBooleanTweakOption(m_dialog, m_ui.tweakOptionTable, tr("Enable MCP Server"), Settings::DEBUG_SECTION_NAME,
+                        "EnableMCPServer", false);
+  addIntRangeTweakOption(m_dialog, m_ui.tweakOptionTable, tr("MCP Server Port"), Settings::DEBUG_SECTION_NAME,
+                         "MCPServerPort", 1, 65535, Settings::DEFAULT_MCP_SERVER_PORT);
 
   addBooleanTweakOption(m_dialog, m_ui.tweakOptionTable, tr("Enable PCSX Expansion Region"),
                         Settings::DEBUG_SECTION_NAME, "PCSXExpansionRegion", false);
@@ -257,6 +261,8 @@ void DebuggingSettingsWidget::onResetToDefaultClicked()
     sif->DeleteValue(Settings::CDROM_SECTION_NAME, "SubQSkew");
     sif->DeleteValue(Settings::DEBUG_SECTION_NAME, "EnableGDBServer");
     sif->DeleteValue(Settings::DEBUG_SECTION_NAME, "GDBServerPort");
+    sif->DeleteValue(Settings::DEBUG_SECTION_NAME, "EnableMCPServer");
+    sif->DeleteValue(Settings::DEBUG_SECTION_NAME, "MCPServerPort");
     sif->DeleteValue(Settings::DEBUG_SECTION_NAME, "PCSXExpansionRegion");
     sif->DeleteValue(Settings::PCDRV_SECTION_NAME, "Enabled");
     sif->DeleteValue(Settings::PCDRV_SECTION_NAME, "EnableWrites");

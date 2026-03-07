@@ -28,6 +28,7 @@
 #include "host.h"
 #include "imgui_overlays.h"
 #include "interrupt_controller.h"
+#include "mcp_server.h"
 #include "mdec.h"
 #include "memory_card.h"
 #include "pad.h"
@@ -1879,6 +1880,10 @@ void System::PauseSystem(bool paused)
 
     GDBServer::OnSystemPaused();
 
+#ifdef ENABLE_MCP_SERVER
+    MCPServer::OnSystemPaused();
+#endif
+
     Host::OnSystemPaused();
     UpdateDisplayVSync();
     VideoThread::PresentCurrentFrame();
@@ -1894,6 +1899,10 @@ void System::PauseSystem(bool paused)
       InhibitScreensaver(true);
 
     GDBServer::OnSystemResumed();
+
+#ifdef ENABLE_MCP_SERVER
+    MCPServer::OnSystemResumed();
+#endif
 
     Host::OnSystemResumed();
     UpdateDisplayVSync();
@@ -2459,6 +2468,10 @@ void System::FrameDone()
   }
 
   DiscordPresence::Poll();
+
+#ifdef ENABLE_MCP_SERVER
+  MCPServer::OnFrameEnd();
+#endif
 
   // Save states for runahead.
   if (s_state.runahead_frames > 0)
@@ -5623,6 +5636,16 @@ void System::CheckForSettingsChanges(const Settings& old_settings)
       }
     }
   }
+
+#ifdef ENABLE_MCP_SERVER
+  if (g_settings.enable_mcp_server != old_settings.enable_mcp_server ||
+      g_settings.mcp_server_port != old_settings.mcp_server_port)
+  {
+    MCPServer::Shutdown();
+    if (g_settings.enable_mcp_server)
+      MCPServer::Initialize(g_settings.mcp_server_port);
+  }
+#endif
 
   if (g_settings.disable_background_input != old_settings.disable_background_input)
     InputManager::UpdateInputIgnoreState();

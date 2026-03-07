@@ -15,6 +15,7 @@
 #include "host.h"
 #include "imgui_overlays.h"
 #include "interrupt_controller.h"
+#include "mcp_server.h"
 #include "mdec.h"
 #include "performance_counters.h"
 #include "settings.h"
@@ -4443,6 +4444,10 @@ void GPU::FinishVRAMWrite(bool write_partial_row)
                      s_locals.vram_transfer.width, s_locals.vram_transfer.height,
                      sizeof(u16) * s_locals.vram_transfer.width, s_locals.blit_buffer.data(), true);
     }
+
+    // Check MCP VRAM write watchpoints before updating VRAM.
+    MCPServer::OnVRAMWrite(s_locals.vram_transfer.x, s_locals.vram_transfer.y, s_locals.vram_transfer.width,
+                           s_locals.vram_transfer.height);
 
     UpdateVRAM(s_locals.vram_transfer.x, s_locals.vram_transfer.y, s_locals.vram_transfer.width,
                s_locals.vram_transfer.height, s_locals.blit_buffer.data(), s_locals.GPUSTAT.set_mask_while_drawing,
