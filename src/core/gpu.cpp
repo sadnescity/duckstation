@@ -127,7 +127,7 @@ static constexpr size_t MAX_POLYLINE_BUFFER_SIZE = VRAM_1MB_SIZE / sizeof(u64);
 } // namespace
 
 /// Returns true if no data is being sent from VRAM to the DAC or that no portion of VRAM would be visible on screen.
-static bool IsDisplayDisabled();
+bool IsDisplayDisabled();
 
 /// Returns true if interlaced rendering is enabled and force progressive scan is disabled.
 static bool IsInterlacedRenderingEnabled();
@@ -140,8 +140,8 @@ static TickCount GetTicksUntilLine(u32 line);
 /// Returns true if a raster scanline or command execution is pending.
 static bool IsCommandCompletionPending();
 
-static float ComputeHorizontalFrequency();
-static float ComputeVerticalFrequency();
+float ComputeHorizontalFrequency();
+float ComputeVerticalFrequency();
 static u64 GetCRTCLineSubTicks();
 static u64 GetCRTCFieldSubTicks();
 static u64 GetCRTCBeamSubTicks();
@@ -1785,7 +1785,7 @@ GSVector4i GPU::GetCRTCVRAMSourceRect()
   return GSVector4i::xyxy(origin, origin.add32(rc.zw()));
 }
 
-ALWAYS_INLINE bool GPU::IsDisplayDisabled()
+bool GPU::IsDisplayDisabled()
 {
   return s_locals.GPUSTAT.display_disable || s_locals.crtc_state.display_vram_width == 0 ||
          s_locals.crtc_state.display_vram_height == 0;
