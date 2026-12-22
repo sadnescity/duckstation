@@ -2470,10 +2470,6 @@ void System::FrameDone()
   DiscordPresence::Poll();
 
 #ifdef ENABLE_MCP_SERVER
-  // The core thread never goes idle while a game runs, so the idle-loop poll in
-  // Core::IdleUpdate() does not run. Without this the listen socket is open and
-  // silent: connections are accepted but nothing is ever read.
-  MCPServer::PollUntil(0);
   MCPServer::OnFrameEnd();
 #endif
 
@@ -2725,10 +2721,15 @@ void System::Throttle(Timer::Value current_time, Timer::Value sleep_until)
     return;
   }
 
-  // If we are running the GDB server and have clients, process events while we wait instead of only sleeping.
+  // If we are running the GDB or MCP server and have clients, process events while we wait instead of only sleeping.
   // That way in a query->response->query->response chain, we don't process only one message per frame.
   // Host event loops generally have millisecond precision, so stop waiting slightly early and sleep the remainder.
-  if (GDBServer::HasAnyClients())
+#ifdef ENABLE_MCP_SERVER
+  const bool has_debug_clients = (GDBServer::HasAnyClients() || MCPServer::HasAnyClients());
+#else
+  const bool has_debug_clients = GDBServer::HasAnyClients();
+#endif
+  if (has_debug_clients)
   {
     const Timer::Value event_wait_until = sleep_until - Timer::ConvertMillisecondsToValue(1.0);
     while (System::IsRunning() && Timer::GetCurrentValue() < event_wait_until)

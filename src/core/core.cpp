@@ -857,6 +857,10 @@ void Core::IdleUpdate()
   HTTPDownloader::PollRequests();
 
   Achievements::IdleUpdate();
+
+#ifdef ENABLE_MCP_SERVER
+  MCPServer::IdleUpdate();
+#endif
 }
 
 void Core::OnApplicationBackgroundStateChanged(bool in_background)

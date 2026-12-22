@@ -76,10 +76,10 @@
 
 LOG_CHANNEL(MCPServer);
 
-// NOTE: The socket multiplexer is owned by this server and polled from the core thread
-// (Core::Idle -> MCPServer::PollUntil), so all OnRead() callbacks and tool handlers execute
-// on the core thread. No additional dispatch is needed for direct CPU/memory/hardware state
-// access.
+// NOTE: Socket events are delivered on the multiplexer's worker thread. The socket callbacks only
+// hand the received bytes over to the core thread, so HTTP parsing, all of the state below and the
+// tool handlers run on the core thread. No additional dispatch is needed for direct
+// CPU/memory/hardware state access.
 
 struct ToolResult
 {
@@ -252,6 +252,11 @@ protected:
   void OnRead() override;
 
 private:
+  // Socket callbacks run on the multiplexer's worker thread, these run on the core thread.
+  void OnConnectedOnCoreThread();
+  void OnDisconnectedOnCoreThread(const Error& error);
+  void OnDataOnCoreThread(std::string_view data);
+
   void ProcessHttpRequest(const std::string& method, const std::string& path,
                           const std::string& body);
   void ProcessJsonRpc(const std::string& json_body);
@@ -279,7 +284,7 @@ private:
   bool m_is_sse = false;
   bool m_last_auth_ok = false;
 
-  // Per-request parsed headers (set in OnRead, consumed in ProcessHttpRequest).
+  // Per-request parsed headers (set in OnDataOnCoreThread, consumed in ProcessHttpRequest).
   bool m_accept_sse = false;
   std::string m_origin_header;
   std::string m_mcp_session_id_header;
@@ -306,7 +311,6 @@ private:
 
 } // namespace
 
-static std::unique_ptr<SocketMultiplexer> s_mcp_multiplexer;
 static std::shared_ptr<ListenSocket> s_mcp_listen_socket;
 static std::vector<std::shared_ptr<ClientSocket>> s_mcp_clients;
 static std::vector<std::shared_ptr<ClientSocket>> s_sse_clients;
@@ -7215,7 +7219,10 @@ static void LogStreamCallback(void* /*pUserParam*/, Log::MessageCategory categor
   const std::string data = fmt::format("{{\"level\":\"{}\",\"logger\":\"{}\",\"data\":{}}}",
                                         level_name, Log::GetChannelName(channel),
                                         escaped_message);
-  BroadcastSSEEvent("notifications/message", data);
+
+  // Messages can be logged from any thread, including the socket worker while it holds a socket's lock,
+  // so writing to clients from here could deadlock.
+  Host::RunOnCoreThread([data]() { BroadcastSSEEvent("notifications/message", data); });
 }
 
 static void NotifyResourceUpdated(const std::string& uri)
@@ -7252,11 +7259,35 @@ MCPServer::ClientSocket::~ClientSocket() = default;
 
 void MCPServer::ClientSocket::OnConnected()
 {
+  Host::RunOnCoreThread(
+    [client = std::static_pointer_cast<ClientSocket>(shared_from_this())]() { client->OnConnectedOnCoreThread(); });
+}
+
+void MCPServer::ClientSocket::OnConnectedOnCoreThread()
+{
+  // Could have disconnected before we got here.
+  if (!IsConnected())
+    return;
+
   INFO_LOG("MCP client {} connected.", GetRemoteAddress().ToString());
   s_mcp_clients.push_back(std::static_pointer_cast<ClientSocket>(shared_from_this()));
 }
 
 void MCPServer::ClientSocket::OnDisconnected(const Error& error)
+{
+  // Explicit Close() calls from the core thread, e.g. shutdown or a failed write, can be handled immediately.
+  if (Host::IsOnCoreThread())
+  {
+    OnDisconnectedOnCoreThread(error);
+    return;
+  }
+
+  Host::RunOnCoreThread([client = std::static_pointer_cast<ClientSocket>(shared_from_this()), error]() {
+    client->OnDisconnectedOnCoreThread(error);
+  });
+}
+
+void MCPServer::ClientSocket::OnDisconnectedOnCoreThread(const Error& error)
 {
   INFO_LOG("MCP client {} disconnected: {}", GetRemoteAddress().ToString(), error.GetDescription());
 
@@ -7282,13 +7313,10 @@ void MCPServer::ClientSocket::OnDisconnected(const Error& error)
   const auto iter =
     std::find_if(s_mcp_clients.begin(), s_mcp_clients.end(),
                  [this](const std::shared_ptr<ClientSocket>& rhs) { return (rhs.get() == this); });
-  if (iter == s_mcp_clients.end())
-  {
-    ERROR_LOG("Unknown MCP client disconnected? This should never happen.");
-    return;
-  }
 
-  s_mcp_clients.erase(iter);
+  // Not in the list if we disconnected before the connection was handled.
+  if (iter != s_mcp_clients.end())
+    s_mcp_clients.erase(iter);
 }
 
 void MCPServer::ClientSocket::OnRead()
@@ -7297,9 +7325,21 @@ void MCPServer::ClientSocket::OnRead()
   if (buffer.empty())
     return;
 
-  // Append incoming data to our accumulation buffer.
-  m_recv_buffer.append(reinterpret_cast<const char*>(buffer.data()), buffer.size());
+  Host::RunOnCoreThread([client = std::static_pointer_cast<ClientSocket>(shared_from_this()),
+                         data = std::string(reinterpret_cast<const char*>(buffer.data()), buffer.size())]() {
+    client->OnDataOnCoreThread(data);
+  });
   ReleaseReadBuffer(buffer.size());
+}
+
+void MCPServer::ClientSocket::OnDataOnCoreThread(std::string_view data)
+{
+  // Drop anything that arrives for a client that has since disconnected.
+  if (!IsConnected())
+    return;
+
+  // Append incoming data to our accumulation buffer.
+  m_recv_buffer.append(data);
 
   // Try to parse a complete HTTP request.
   for (;;)
@@ -9010,17 +9050,18 @@ bool MCPServer::Initialize(u16 port, std::string_view auth_token, std::string_vi
     return false;
   }
 
-  if (!(s_mcp_multiplexer = SocketMultiplexer::Create(&error)))
+  SocketMultiplexer* const multiplexer = System::GetSocketMultiplexer(&error);
+  if (!multiplexer)
   {
     ERROR_LOG("Failed to create socket multiplexer: {}", error.GetDescription());
     return false;
   }
 
-  s_mcp_listen_socket = s_mcp_multiplexer->CreateListenSocket<ClientSocket>(address.value(), &error);
+  s_mcp_listen_socket = multiplexer->CreateListenSocket<ClientSocket>(address.value(), &error);
   if (!s_mcp_listen_socket)
   {
     ERROR_LOG("Failed to create listen socket: {}", error.GetDescription());
-    s_mcp_multiplexer.reset();
+    System::ReleaseSocketMultiplexer();
     return false;
   }
 
@@ -9031,6 +9072,11 @@ bool MCPServer::Initialize(u16 port, std::string_view auth_token, std::string_vi
 bool MCPServer::IsActive()
 {
   return s_mcp_listen_socket != nullptr;
+}
+
+bool MCPServer::HasAnyClients()
+{
+  return !s_mcp_clients.empty();
 }
 
 void MCPServer::Shutdown()
@@ -9046,16 +9092,13 @@ void MCPServer::Shutdown()
     client->CloseListenStream();
   s_listen_clients.clear();
 
-  INFO_LOG("Disconnecting {} MCP clients...", s_mcp_clients.size());
-  while (!s_mcp_clients.empty())
-  {
-    // Maintain a reference so we don't delete while in scope.
-    std::shared_ptr<ClientSocket> client = s_mcp_clients.back();
-    client->Close();
-  }
-
-  // SSE clients are also in s_mcp_clients, so they should already be cleaned up.
-  // Clear the SSE list just in case.
+  // Since we're on the core thread, the disconnect callbacks run immediately and remove the clients.
+  // Clients disconnected by the worker may still have their core-thread callbacks queued.
+  INFO_LOG("Stopping MCP server, disconnecting {} clients.", s_mcp_clients.size());
+  s_mcp_listen_socket->CloseWithClients();
+  s_mcp_listen_socket.reset();
+  System::ReleaseSocketMultiplexer();
+  s_mcp_clients.clear();
   s_sse_clients.clear();
 
   // Clear session state.
@@ -9087,49 +9130,23 @@ void MCPServer::Shutdown()
 
   s_auth_token.clear();
   s_cors_origin.clear();
-
-  INFO_LOG("Stopping MCP server.");
-  s_mcp_listen_socket->Close();
-  s_mcp_listen_socket.reset();
-  s_mcp_multiplexer.reset();
 }
 
-void MCPServer::PollUntil(u64 max_poll_time)
+void MCPServer::IdleUpdate()
 {
-  if (!s_mcp_multiplexer)
-    return;
-
   // Keep idle subscriptions/listen streams from being dropped by client or proxy timeouts.
-  if (!s_listen_clients.empty())
-  {
-    const Timer::Value now = Timer::GetCurrentValue();
-    if (Timer::ConvertValueToSeconds(now - s_last_listen_keepalive) >= LISTEN_KEEPALIVE_INTERVAL_SECONDS)
-    {
-      s_last_listen_keepalive = now;
-      for (const std::shared_ptr<ClientSocket>& client : s_listen_clients)
-        client->SendListenKeepAlive();
-    }
-  }
-
-  if (max_poll_time == 0)
-  {
-    s_mcp_multiplexer->PollEventsWithTimeout(0);
+  if (s_listen_clients.empty())
     return;
-  }
 
-  // Keep polling until we time out; a single tool call is several back-and-forth packets.
-  // Break out if the pause state changes, because a frame probably needs to run.
-  const bool was_running = System::IsRunning();
-  const bool exact = (was_running && g_settings.display_optimal_frame_pacing);
-  Timer::Value poll_start_time = Timer::GetCurrentValue();
-  for (;;)
-  {
-    const u32 sleep_ms = static_cast<u32>(Timer::ConvertValueToMilliseconds(max_poll_time - poll_start_time));
-    s_mcp_multiplexer->PollEventsWithTimeout(sleep_ms);
-    poll_start_time = Timer::GetCurrentValue();
-    if (poll_start_time >= max_poll_time || System::IsRunning() != was_running || (!exact && sleep_ms == 0))
-      break;
-  }
+  const Timer::Value now = Timer::GetCurrentValue();
+  if (Timer::ConvertValueToSeconds(now - s_last_listen_keepalive) < LISTEN_KEEPALIVE_INTERVAL_SECONDS)
+    return;
+
+  s_last_listen_keepalive = now;
+
+  // Must use indexing, because a failed write removes the client from the list.
+  for (size_t i = 0; i < s_listen_clients.size(); i++)
+    s_listen_clients[i]->SendListenKeepAlive();
 }
 
 void MCPServer::OnSystemPaused()
@@ -9220,6 +9237,9 @@ void MCPServer::OnFrameEnd()
 {
   if (!s_mcp_listen_socket)
     return;
+
+  // The core thread doesn't go idle while a game is running.
+  IdleUpdate();
 
   // Tick auto-release timers.
   for (auto it = s_auto_releases.begin(); it != s_auto_releases.end();)
