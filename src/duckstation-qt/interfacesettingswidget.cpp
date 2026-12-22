@@ -2,18 +2,14 @@
 // SPDX-License-Identifier: CC-BY-NC-ND-4.0
 
 #include "interfacesettingswidget.h"
-#include "autoupdaterdialog.h"
 #include "mainwindow.h"
 #include "qtutils.h"
 #include "settingswindow.h"
 #include "settingwidgetbinder.h"
 
-#include "scmversion/scmversion.h"
-
 #include "common/error.h"
 #include "common/string_util.h"
 
-#include <QtWidgets/QProgressDialog>
 #include <ranges>
 
 #include "moc_interfacesettingswidget.cpp"
@@ -145,16 +141,6 @@ InterfaceSettingsWidget::InterfaceSettingsWidget(SettingsWindow* dialog, QWidget
     connect(m_ui.theme, &QComboBox::currentIndexChanged, this,
             &InterfaceSettingsWidget::updateDisableStyleSheetsEnabled);
     updateDisableStyleSheetsEnabled();
-
-    SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.autoUpdateEnabled, AutoUpdaterDialog::CONFIG_SECTION_NAME,
-                                                 "CheckAtStartup", true);
-    for (const auto& [name, desc] : AutoUpdaterDialog::getChannelList())
-      m_ui.autoUpdateTag->addItem(desc, name);
-    SettingWidgetBinder::BindWidgetToStringSetting(sif, m_ui.autoUpdateTag, AutoUpdaterDialog::CONFIG_SECTION_NAME,
-                                                   "UpdateTag", AutoUpdaterDialog::getDefaultTag());
-    connect(m_ui.checkForUpdates, &QPushButton::clicked, this, &InterfaceSettingsWidget::checkForUpdates);
-
-    m_ui.autoUpdateCurrentVersion->setText(tr("%1 (%2)").arg(g_scm_version_str, g_scm_date_str));
   }
   else
   {
@@ -169,15 +155,6 @@ InterfaceSettingsWidget::InterfaceSettingsWidget(SettingsWindow* dialog, QWidget
     QtUtils::SafeDeleteWidget(m_ui.theme);
     if (m_ui.appearanceLayout->isEmpty())
       QtUtils::SafeDeleteWidget(m_ui.appearanceGroup);
-
-    delete m_ui.updatesGroup;
-    m_ui.autoUpdateTagLabel = nullptr;
-    m_ui.autoUpdateTag = nullptr;
-    m_ui.autoUpdateCurrentVersionLabel = nullptr;
-    m_ui.autoUpdateCurrentVersion = nullptr;
-    m_ui.autoUpdateCheckLayout = nullptr;
-    m_ui.autoUpdateEnabled = nullptr;
-    m_ui.checkForUpdates = nullptr;
   }
 
   updateRenderToSeparateWindowOptions();
@@ -259,15 +236,6 @@ InterfaceSettingsWidget::InterfaceSettingsWidget(SettingsWindow* dialog, QWidget
     }
     dialog->registerWidgetHelp(m_ui.theme, tr("Theme"), default_theme_name,
                                tr("Selects the theme for the application."));
-
-    dialog->registerWidgetHelp(m_ui.autoUpdateTag, tr("Update Channel"),
-                               AutoUpdaterDialog::getTagDisplayName(AutoUpdaterDialog::getDefaultTag()),
-                               tr("Selects the channel that will be checked for updates to the application. The "
-                                  "<strong>preview</strong> channel contains the latest changes, and may be unstable. "
-                                  "The <strong>latest</strong> channel tracks the latest release."));
-    dialog->registerWidgetHelp(m_ui.autoUpdateEnabled, tr("Enable Automatic Update Check"), tr("Checked"),
-                               tr("Automatically checks for updates to the program on startup. Updates can be deferred "
-                                  "until later or skipped entirely."));
   }
 }
 
@@ -332,29 +300,4 @@ void InterfaceSettingsWidget::onLanguageChanged()
 void InterfaceSettingsWidget::updateDisableStyleSheetsEnabled()
 {
   m_disable_style_sheets->setEnabled(QtHost::IsStylesheetTheme(m_ui.theme->currentData().toString().toStdString()));
-}
-
-void InterfaceSettingsWidget::checkForUpdates()
-{
-  // this will return null if there's already a check in progress
-  AutoUpdaterDialog* const dlg = g_main_window->createAutoUpdaterDialog(this, true);
-  if (!dlg)
-    return;
-
-  QProgressDialog* const pdlg =
-    new QProgressDialog(QCoreApplication::translate("MainWindow", "Checking for updates..."),
-                        qApp->translate("QPlatformTheme", "Cancel"), 0, 0, this);
-  pdlg->setWindowTitle(m_dialog->windowTitle());
-  pdlg->setAttribute(Qt::WA_DeleteOnClose);
-  pdlg->setMinimumWidth(400);
-  pdlg->open();
-
-  connect(pdlg, &QProgressDialog::canceled, dlg, [pdlg, dlg]() {
-    // Qt sends cancelled() on close...
-    if (pdlg->wasCanceled())
-      dlg->cancel();
-  });
-  connect(dlg, &AutoUpdaterDialog::updateCheckAboutToComplete, pdlg, &QProgressDialog::close);
-
-  dlg->queueUpdateCheck(true, true);
 }

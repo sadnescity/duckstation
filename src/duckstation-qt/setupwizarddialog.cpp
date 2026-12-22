@@ -3,7 +3,6 @@
 
 #include "setupwizarddialog.h"
 #include "achievementlogindialog.h"
-#include "autoupdaterdialog.h"
 #include "biossettingswidget.h"
 #include "controllerbindingwidgets.h"
 #include "controllersettingwidgetbinder.h"
@@ -201,12 +200,6 @@ void SetupWizardDialog::setupLanguagePage(bool initial)
   m_ui.language->clear();
   InterfaceSettingsWidget::setupLanguageCombo(m_ui.language);
   connect(m_ui.language, &QComboBox::currentIndexChanged, this, &SetupWizardDialog::languageChanged);
-
-  if (initial)
-  {
-    SettingWidgetBinder::BindWidgetToBoolSetting(nullptr, m_ui.autoUpdateEnabled,
-                                                 AutoUpdaterDialog::CONFIG_SECTION_NAME, "CheckAtStartup", true);
-  }
 }
 
 void SetupWizardDialog::languageChanged()

@@ -24,7 +24,6 @@ private:
   void updateRenderToSeparateWindowOptions();
   void onLanguageChanged();
   void updateDisableStyleSheetsEnabled();
-  void checkForUpdates();
 
   Ui::InterfaceSettingsWidget m_ui;
 

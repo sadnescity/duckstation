@@ -32,7 +32,6 @@ class DisplayContainer;
 class LogWidget;
 class SettingsWindow;
 class ControllerSettingsWindow;
-class AutoUpdaterDialog;
 class MemoryCardEditorWindow;
 class DebuggerWindow;
 class MemoryScannerWindow;
@@ -89,12 +88,6 @@ public:
 
   /// Disable createPopupMenu(), the menu is bogus.
   QMenu* createPopupMenu() override;
-
-  /// Performs update check if enabled in settings.
-  void startupUpdateCheck();
-
-  /// Queues an update check, with the window parented to the specified window.
-  AutoUpdaterDialog* createAutoUpdaterDialog(QWidget* parent, bool display_message);
 
   /// Opens memory card editor with the specified paths.
   void openMemoryCardEditor(const QString& card_a_path, const QString& card_b_path);
@@ -207,9 +200,6 @@ private:
   void setGameListEntryCoverImage(const GameList::Entry* entry);
   void clearGameListEntryPlayTime(const GameList::Entry* entry);
   void destroySubWindows();
-
-  void checkForUpdates(bool display_message, bool ignore_skipped_updates);
-  void showAutoUpdaterWindow();
 
   void notifyRAIntegrationOfWindowChange();
 
@@ -364,7 +354,6 @@ private:
   ControllerSettingsWindow* m_controller_settings_window = nullptr;
   ControllerSettingsWindow* m_input_profile_editor_window = nullptr;
 
-  AutoUpdaterDialog* m_auto_updater_dialog = nullptr;
   MemoryCardEditorWindow* m_memory_card_editor_window = nullptr;
   DebuggerWindow* m_debugger_window = nullptr;
   MemoryScannerWindow* m_memory_scanner_window = nullptr;

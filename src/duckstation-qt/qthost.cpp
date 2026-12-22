@@ -3532,9 +3532,6 @@ int main(int argc, char* argv[])
   else
     s_state.start_fullscreen_ui_fullscreen = false;
 
-  // Always kick off update check. It'll take over if the user is booting a game fullscreen.
-  g_main_window->startupUpdateCheck();
-
   if (autoboot)
     g_core_thread->bootSystem(std::move(autoboot));
 

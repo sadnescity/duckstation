@@ -116,8 +116,6 @@
     <addaction name="actionGitHubRepository"/>
     <addaction name="actionDiscordServer"/>
     <addaction name="separator"/>
-    <addaction name="actionCheckForUpdates"/>
-    <addaction name="separator"/>
     <addaction name="actionViewThirdPartyNotices"/>
     <addaction name="actionAboutQt"/>
     <addaction name="actionAbout"/>
@@ -690,18 +688,6 @@
    </property>
    <property name="toolTip">
     <string>Opens a link to the Discord server for the application.</string>
-   </property>
-  </action>
-  <action name="actionCheckForUpdates">
-   <property name="icon">
-    <iconset resource="resources/duckstation-qt.qrc">
-     <normaloff>:/icons/monochrome/svg/download-2-line.svg</normaloff>:/icons/monochrome/svg/download-2-line.svg</iconset>
-   </property>
-   <property name="text">
-    <string>Check for &amp;Updates...</string>
-   </property>
-   <property name="toolTip">
-    <string>Checks if any application updates are available for download.</string>
    </property>
   </action>
   <action name="actionViewThirdPartyNotices">

@@ -4,7 +4,6 @@
 #include "mainwindow.h"
 #include "aboutdialog.h"
 #include "achievementlogindialog.h"
-#include "autoupdaterdialog.h"
 #include "controllersettingswindow.h"
 #include "coverdownloadwindow.h"
 #include "debuggerwindow.h"
@@ -934,7 +933,6 @@ void MainWindow::destroySubWindows()
   QtUtils::CloseAndDeleteWindow(m_memory_scanner_window);
   QtUtils::CloseAndDeleteWindow(m_debugger_window);
   QtUtils::CloseAndDeleteWindow(m_memory_card_editor_window);
-  QtUtils::CloseAndDeleteWindow(m_auto_updater_dialog);
   QtUtils::CloseAndDeleteWindow(m_controller_settings_window);
   QtUtils::CloseAndDeleteWindow(m_input_profile_editor_window);
   QtUtils::CloseAndDeleteWindow(m_settings_window);
@@ -2756,7 +2754,6 @@ void MainWindow::connectSignals()
           [this]() { AboutDialog::openThirdPartyNotices(this); });
   connect(m_ui.actionAboutQt, &QAction::triggered, qApp, &QApplication::aboutQt);
   connect(m_ui.actionAbout, &QAction::triggered, this, &MainWindow::onAboutActionTriggered);
-  connect(m_ui.actionCheckForUpdates, &QAction::triggered, this, [this]() { checkForUpdates(true, true); });
   connect(m_ui.actionMemoryCardEditor, &QAction::triggered, this, &MainWindow::onToolsMemoryCardEditorTriggered);
   connect(m_ui.actionMemoryEditor, &QAction::triggered, this, &MainWindow::onToolsMemoryEditorTriggered);
   connect(m_ui.actionMemoryScanner, &QAction::triggered, this, &MainWindow::onToolsMemoryScannerTriggered);
@@ -3263,14 +3260,6 @@ void MainWindow::resizeEvent(QResizeEvent* event)
 
   if (g_log_window && g_log_window->isAttachedToMainWindow())
     g_log_window->reattachToMainWindow();
-}
-
-void MainWindow::startupUpdateCheck()
-{
-  if (!Core::GetBaseBoolSettingValue(AutoUpdaterDialog::CONFIG_SECTION_NAME, "CheckAtStartup", true))
-    return;
-
-  checkForUpdates(false, false);
 }
 
 void MainWindow::updateDebugMenuVisibility()
@@ -3812,96 +3801,6 @@ void MainWindow::onToolsOpenTextureDirectoryTriggered()
     dir = QStringLiteral("%1" FS_OSPATH_SEPARATOR_STR "%2").arg(dir, s_locals.current_game_serial);
 
   QtUtils::OpenURL(this, QUrl::fromLocalFile(dir));
-}
-
-AutoUpdaterDialog* MainWindow::createAutoUpdaterDialog(QWidget* parent, bool display_message)
-{
-  DebugAssert(parent);
-
-  // The user could click Check for Updates while an update check is in progress.
-  // Don't show an incomplete dialog in this case.
-  if (m_auto_updater_dialog)
-  {
-    // Only raise it if it is waiting.
-    if (m_auto_updater_dialog && m_auto_updater_dialog->areUpdatesAvailable())
-      showAutoUpdaterWindow();
-
-    return nullptr;
-  }
-
-  m_auto_updater_dialog = new AutoUpdaterDialog(parent);
-
-  // display status message indicating check is in progress
-  // technically this could conflict with the game list refresh, but this is only for manual update checks.
-  // by that point the game list refresh should have completed anyway
-  if (display_message && parent == this)
-  {
-    setProgressBar(0, 0);
-    m_ui.statusBar->showMessage(tr("Checking for updates..."));
-
-    connect(m_auto_updater_dialog, &AutoUpdaterDialog::updateCheckCompleted, this, [this](bool) {
-      clearProgressBar();
-      m_ui.statusBar->clearMessage();
-    });
-  }
-
-  connect(m_auto_updater_dialog, &AutoUpdaterDialog::closed, this, [this]() {
-    if (!m_auto_updater_dialog)
-      return;
-
-    m_auto_updater_dialog->deleteLater();
-    m_auto_updater_dialog = nullptr;
-  });
-
-  connect(m_auto_updater_dialog, &AutoUpdaterDialog::updateCheckCompleted, this, [this](bool update_available) {
-    if (!m_auto_updater_dialog)
-      return;
-
-    if (update_available)
-    {
-      showAutoUpdaterWindow();
-    }
-    else
-    {
-      // NOTE: Looks terrifying, but it uses deleteLater() so it's okay.
-      m_auto_updater_dialog->disconnect(m_auto_updater_dialog, &AutoUpdaterDialog::closed, this, nullptr);
-      QtUtils::CloseAndDeleteWindow(m_auto_updater_dialog);
-    }
-  });
-
-  return m_auto_updater_dialog;
-}
-
-void MainWindow::checkForUpdates(bool display_message, bool ignore_skipped_updates)
-{
-  AutoUpdaterDialog* const dialog = createAutoUpdaterDialog(this, display_message);
-  if (!dialog)
-    return;
-
-  m_auto_updater_dialog->queueUpdateCheck(display_message, ignore_skipped_updates);
-}
-
-void MainWindow::showAutoUpdaterWindow()
-{
-  if (isRenderingFullscreen())
-  {
-    // Gotta get out of fullscreen first.
-    g_core_thread->setFullscreenWithCompletionHandler(false, []() { g_main_window->showAutoUpdaterWindow(); });
-    return;
-  }
-
-  if (m_auto_updater_dialog->isVisible())
-  {
-    QtUtils::ShowOrRaiseWindow(m_auto_updater_dialog);
-    return;
-  }
-
-  // If the main window cannot be shown (e.g. render to separate), then don't make it window-modal.
-  // Otherwise it ends as a sheet on MacOS, and leaves an empty main window behind.
-  if (!isVisible())
-    m_auto_updater_dialog->show();
-  else
-    m_auto_updater_dialog->open();
 }
 
 void* MainWindow::getNativeWindowId()
