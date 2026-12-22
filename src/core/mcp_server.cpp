@@ -29,6 +29,7 @@
 #include "memory_card.h"
 #include "memory_card_image.h"
 #include "pad.h"
+#include "performance_counters.h"
 #include "timing_event.h"
 
 #include "util/cd_image.h"
@@ -69,6 +70,8 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
@@ -421,6 +424,19 @@ static void ResetSessionState()
   s_next_pause_reason.clear();
 }
 
+// ---- Disc helpers ----
+
+static bool IsMediaPS1Disc()
+{
+  return (CDROM::HasMedia() && CDROM::GetDiscRegion() != DiscRegion::NonPS1);
+}
+
+static bool IsMediaAudioCD()
+{
+  const CDImage* const media = CDROM::GetMedia();
+  return (media && media->GetTrackMode(1) == CDImage::TrackMode::Audio);
+}
+
 // ---- VRAM sync helpers ----
 // GPU::ReadVRAM / GPU::UpdateVRAM are private members of GPU. Reproduce their public
 // GPUBackend command path here so we can sync the CPU-side g_vram mirror with the GPU
@@ -654,7 +670,7 @@ static Controller* GetControllerForSlot(u32 slot)
 static std::optional<u32> ResolveBindIndex(Controller* controller, ControllerType type,
                                            const std::string& button_name)
 {
-  const Controller::ControllerInfo& info = Controller::GetControllerInfo(type);
+  const ControllerInfo& info = Controller::GetControllerInfo(type);
   for (const auto& binding : info.bindings)
   {
     if (StringUtil::EqualNoCase(binding.name, button_name))
@@ -867,7 +883,7 @@ static ToolResult HandleGetControllerState(const JsonValue& args)
     return ToolResult::Error(MCP_ERR_OPERATION_FAILED,fmt::format("No controller in slot {}", slot));
 
   const ControllerType type = controller->GetType();
-  const Controller::ControllerInfo& info = Controller::GetControllerInfo(type);
+  const ControllerInfo& info = Controller::GetControllerInfo(type);
 
   const u32 button_bits = controller->GetButtonStateBits();
   const std::optional<u32> analog_bytes = controller->GetAnalogInputBytes();
@@ -881,7 +897,7 @@ static ToolResult HandleGetControllerState(const JsonValue& args)
   w.StartObject();
   for (const auto& binding : info.bindings)
   {
-    if (binding.type == InputBindingInfo::Type::Button)
+    if (binding.type == InputBindingType::Button)
       w.KeyBool(binding.name, ((button_bits & (1u << binding.bind_index)) != 0));
   }
   w.EndObject();
@@ -915,7 +931,7 @@ static ToolResult HandleListControllers([[maybe_unused]] const JsonValue& args)
     if (type == ControllerType::None)
       continue;
 
-    const Controller::ControllerInfo& info = Controller::GetControllerInfo(type);
+    const ControllerInfo& info = Controller::GetControllerInfo(type);
 
     w.StartObject();
     w.KeyUint("slot", i);
@@ -932,16 +948,16 @@ static ToolResult HandleListControllers([[maybe_unused]] const JsonValue& args)
       w.KeyUint("bind_index", binding.bind_index);
       switch (binding.type)
       {
-        case InputBindingInfo::Type::Button:
+        case InputBindingType::Button:
           w.KeyString("type", "button");
           break;
-        case InputBindingInfo::Type::Axis:
+        case InputBindingType::Axis:
           w.KeyString("type", "axis");
           break;
-        case InputBindingInfo::Type::HalfAxis:
+        case InputBindingType::HalfAxis:
           w.KeyString("type", "half_axis");
           break;
-        case InputBindingInfo::Type::Motor:
+        case InputBindingType::Motor:
           w.KeyString("type", "motor");
           break;
         default:
@@ -1097,6 +1113,18 @@ static ToolResult HandleGetSettings([[maybe_unused]] const JsonValue& args)
   return ToolResult{w.TakeOutput()};
 }
 
+static void ApplyOverclock(bool enable, u32 numerator, u32 denominator)
+{
+  const u32 old_numerator = g_settings.cpu_overclock_numerator;
+  const u32 old_denominator = g_settings.cpu_overclock_denominator;
+  const bool old_active = g_settings.cpu_overclock_active;
+  g_settings.cpu_overclock_enable = enable;
+  g_settings.cpu_overclock_numerator = numerator;
+  g_settings.cpu_overclock_denominator = denominator;
+  g_settings.UpdateOverclockActive();
+  System::UpdateOverclock(old_numerator, old_denominator, old_active);
+}
+
 static ToolResult HandleSetSetting(const JsonValue& args)
 {
   if (!args.contains("section") || !args["section"].is_string())
@@ -1134,24 +1162,32 @@ static ToolResult HandleSetSetting(const JsonValue& args)
   {
     if (!args["value"].is_bool())
       return ToolResult::Error(JSONRPC_INVALID_PARAMS, "Overclock must be a boolean");
-    g_settings.cpu_overclock_enable = args["value"].get_bool();
-    System::UpdateOverclock();
+    ApplyOverclock(args["value"].get_bool(), g_settings.cpu_overclock_numerator, g_settings.cpu_overclock_denominator);
     applied = true;
   }
   else if (setting_path == "CPU/OverclockNumerator")
   {
-    if (!args["value"].is_number_unsigned())
-      return ToolResult::Error(JSONRPC_INVALID_PARAMS, "OverclockNumerator must be an unsigned integer");
-    g_settings.cpu_overclock_numerator = static_cast<u32>(args["value"].get_uint());
-    System::UpdateOverclock();
+    // Same limit as Settings, the SPU's tick divider (numerator * 768) overflows above it.
+    static constexpr u64 MAX_NUMERATOR = static_cast<u64>(std::numeric_limits<TickCount>::max() / 768);
+    if (!args["value"].is_number_unsigned() || args["value"].get_uint() == 0 ||
+        args["value"].get_uint() > MAX_NUMERATOR)
+    {
+      return ToolResult::Error(JSONRPC_INVALID_PARAMS,
+                               fmt::format("OverclockNumerator must be an integer from 1 to {}", MAX_NUMERATOR));
+    }
+    ApplyOverclock(g_settings.cpu_overclock_enable, static_cast<u32>(args["value"].get_uint()),
+                   g_settings.cpu_overclock_denominator);
     applied = true;
   }
   else if (setting_path == "CPU/OverclockDenominator")
   {
-    if (!args["value"].is_number_unsigned())
-      return ToolResult::Error(JSONRPC_INVALID_PARAMS, "OverclockDenominator must be an unsigned integer");
-    g_settings.cpu_overclock_denominator = static_cast<u32>(args["value"].get_uint());
-    System::UpdateOverclock();
+    if (!args["value"].is_number_unsigned() || args["value"].get_uint() == 0 ||
+        args["value"].get_uint() > std::numeric_limits<u32>::max())
+    {
+      return ToolResult::Error(JSONRPC_INVALID_PARAMS, "OverclockDenominator must be a positive 32-bit integer");
+    }
+    ApplyOverclock(g_settings.cpu_overclock_enable, g_settings.cpu_overclock_numerator,
+                   static_cast<u32>(args["value"].get_uint()));
     applied = true;
   }
   else if (setting_path == "Audio/OutputVolume")
@@ -1280,13 +1316,14 @@ static ToolResult HandleTakeScreenshot(const JsonValue& args)
       return;
     }
 
-    const bool internal_resolution = (mode != DisplayScreenshotMode::ScreenResolution);
+    // Post-processing requires that the size match the window.
+    const bool postfx = (mode == DisplayScreenshotMode::ScreenResolution && g_gpu_device->HasMainSwapChain());
     const bool apply_aspect_ratio = (mode != DisplayScreenshotMode::UncorrectedInternalResolution);
 
     Error error;
     Image image;
-    if (!VideoPresenter::RenderScreenshotToBuffer(static_cast<u32>(size.x), static_cast<u32>(size.y),
-                                                  !internal_resolution, apply_aspect_ratio, &image, &error))
+    if (!VideoPresenter::RenderScreenshotToBuffer(size, GSVector4i::loadh(size), postfx, apply_aspect_ratio, &image,
+                                                  &error))
     {
       error_msg = fmt::format("Failed to render {}x{} screenshot: {}", size.x, size.y, error.GetDescription());
       backend->RestoreDeviceContext();
@@ -1465,7 +1502,7 @@ static ToolResult HandleToggleCheat(const JsonValue& args)
   lock.unlock();
 
   // Reload cheats to apply the change.
-  Cheats::ReloadCheats(true, true, true, true, false);
+  Cheats::ReloadCheats(true, true, true, true, false, false);
 
   JsonWriter w;
   w.StartObject();
@@ -1546,8 +1583,12 @@ static ToolResult HandleSwitchDisc(const JsonValue& args)
   if (args.contains("index") && args["index"].is_number_unsigned())
   {
     const u32 index = static_cast<u32>(args["index"].get_uint());
-    if (!System::SwitchMediaSubImage(index))
+    const CDImage* const media = CDROM::GetMedia();
+    if (!media || !media->HasSubImages() || index >= media->GetSubImageCount() ||
+        !System::InsertMedia(std::string(CDROM::GetMediaPath()).c_str(), index))
+    {
       return ToolResult::Error(MCP_ERR_OPERATION_FAILED,fmt::format("Failed to switch to disc index {}", index));
+    }
 
     JsonWriter w;
     w.StartObject();
@@ -1590,12 +1631,14 @@ static ToolResult HandleListDiscs([[maybe_unused]] const JsonValue& args)
 
   JsonWriter w;
   w.StartObject();
-  w.KeyBool("has_playlist", System::HasMediaSubImages());
+  const CDImage* const media = CDROM::GetMedia();
+  const bool has_sub_images = (media && media->HasSubImages());
+  w.KeyBool("has_playlist", has_sub_images);
 
-  if (System::HasMediaSubImages())
+  if (has_sub_images)
   {
-    const u32 count = System::GetMediaSubImageCount();
-    const u32 current = System::GetMediaSubImageIndex();
+    const u32 count = media->GetSubImageCount();
+    const u32 current = media->GetCurrentSubImage();
 
     w.KeyUint("count", count);
     w.KeyUint("current_index", current);
@@ -1606,7 +1649,7 @@ static ToolResult HandleListDiscs([[maybe_unused]] const JsonValue& args)
     {
       w.StartObject();
       w.KeyUint("index", i);
-      w.KeyString("title", System::GetMediaSubImageTitle(i));
+      w.KeyString("title", media->GetSubImageTitle(i));
       w.KeyBool("current", i == current);
       w.EndObject();
     }
@@ -2503,8 +2546,8 @@ static ToolResult HandleGetCdromState([[maybe_unused]] const JsonValue& args)
 
   const bool has_media = CDROM::HasMedia();
   const DiscRegion disc_region = CDROM::GetDiscRegion();
-  const bool is_ps1_disc = has_media ? CDROM::IsMediaPS1Disc() : false;
-  const bool is_audio_cd = has_media ? CDROM::IsMediaAudioCD() : false;
+  const bool is_ps1_disc = IsMediaPS1Disc();
+  const bool is_audio_cd = IsMediaAudioCD();
   const u32 current_sub_image = CDROM::GetCurrentSubImage();
 
   // Read CDROM status register (index port at offset 0).
@@ -2639,10 +2682,10 @@ static ToolResult HandleDumpVram(const JsonValue& args)
   }
 
   static constexpr u32 VRAM_W = VRAM_WIDTH;
-  static constexpr u32 VRAM_H = VRAM_HEIGHT;
+  const u32 VRAM_H = GPU::GetVRAMHeight();
 
   // Sync GPU-side VRAM into the CPU mirror. On hardware backends g_vram is otherwise stale.
-  SyncVRAMReadback(0, 0, VRAM_W, VRAM_H);
+  SyncVRAMReadback(0, 0, static_cast<u16>(VRAM_W), static_cast<u16>(VRAM_H));
 
   Error error;
 
@@ -2887,10 +2930,11 @@ static ToolResult HandleWatchVramWrite(const JsonValue& args)
                                          DescribeJsonForError(args["x"]), DescribeJsonForError(args["y"]),
                                          DescribeJsonForError(args["width"]), DescribeJsonForError(args["height"])));
 
-  if (*x_opt + *w_opt > 1024 || *y_opt + *h_opt > 512)
+  const u32 vram_height = GPU::GetVRAMHeight();
+  if (*x_opt + *w_opt > VRAM_WIDTH || *y_opt + *h_opt > vram_height)
     return ToolResult::Error(JSONRPC_INVALID_PARAMS,
-      fmt::format("VRAM watch region ({},{})+{}x{} exceeds VRAM bounds (1024x512)",
-                  *x_opt, *y_opt, *w_opt, *h_opt));
+      fmt::format("VRAM watch region ({},{})+{}x{} exceeds VRAM bounds ({}x{})",
+                  *x_opt, *y_opt, *w_opt, *h_opt, static_cast<u32>(VRAM_WIDTH), vram_height));
 
   VRAMWatch watch;
   watch.id = s_next_vram_watch_id++;
@@ -3061,8 +3105,10 @@ static ToolResult HandleGetCop0State([[maybe_unused]] const JsonValue& args)
   w.KeyBool("data_access_breakpoint", (bool)cop0.dcic.data_access_breakpoint);
   w.KeyBool("break_on_data_read", (bool)cop0.dcic.break_on_data_read);
   w.KeyBool("break_on_data_write", (bool)cop0.dcic.break_on_data_write);
-  w.KeyBool("master_enable_break", (bool)cop0.dcic.master_enable_break);
-  w.KeyBool("super_master_enable_1", (bool)cop0.dcic.super_master_enable_1);
+  w.KeyBool("debug_enable", (bool)cop0.dcic.debug_enable);
+  w.KeyBool("kernel_debug_enable", (bool)cop0.dcic.kernel_debug_enable);
+  w.KeyBool("user_debug_enable", (bool)cop0.dcic.user_debug_enable);
+  w.KeyBool("trap_enable", (bool)cop0.dcic.trap_enable);
   w.EndObject();
 
   // Top-level register values
@@ -3517,8 +3563,8 @@ static ToolResult HandleGetCdromExtendedState([[maybe_unused]] const JsonValue& 
   w.KeyBool("has_media", has_media);
   w.KeyString("status_register", FormatHex32(status_reg));
   w.KeyString("disc_region", Settings::GetDiscRegionName(disc_region));
-  w.KeyBool("is_ps1_disc", has_media ? CDROM::IsMediaPS1Disc() : false);
-  w.KeyBool("is_audio_cd", has_media ? CDROM::IsMediaAudioCD() : false);
+  w.KeyBool("is_ps1_disc", IsMediaPS1Disc());
+  w.KeyBool("is_audio_cd", IsMediaAudioCD());
   w.KeyUint("current_sub_image", CDROM::GetCurrentSubImage());
 
   if (has_media)
@@ -3575,7 +3621,7 @@ static ToolResult HandleGetMemoryMap([[maybe_unused]] const JsonValue& args)
     return ToolResult::Error(MCP_ERR_SYSTEM_NOT_RUNNING,"System not running");
 
   static constexpr const char* region_names[] = {
-    "RAM", "RAM Mirror 1", "RAM Mirror 2", "RAM Mirror 3", "EXP1", "Scratchpad", "BIOS", "VRAM", "SPU RAM"
+    "RAM", "EXP1", "Scratchpad", "BIOS", "VRAM", "SPU RAM"
   };
   static_assert(countof(region_names) == static_cast<u32>(Bus::MemoryRegion::Count));
 
@@ -4092,9 +4138,15 @@ static ToolResult HandleGetEnhancedStatus([[maybe_unused]] const JsonValue& args
   w.KeyBool("rewinding", System::IsRewinding());
 
   // Latency stats
-  SmallString latency_str;
-  System::FormatLatencyStats(latency_str);
-  w.KeyString("latency_stats", std::string(latency_str.c_str()));
+  PerformanceStatList latency_stats;
+  System::GetLatencyStats(latency_stats);
+  std::string latency_str;
+  for (const PerformanceStat& stat : latency_stats)
+  {
+    fmt::format_to(std::back_inserter(latency_str), "{}{}: {}", latency_str.empty() ? "" : ", ", stat.label,
+                   stat.value.view());
+  }
+  w.KeyString("latency_stats", latency_str);
 
   w.EndObject();
   return ToolResult{w.TakeOutput()};
@@ -4274,7 +4326,12 @@ static ToolResult HandleRefreshGameList(const JsonValue& args)
     (args.contains("invalidate_cache") && args["invalidate_cache"].is_bool()) ? args["invalidate_cache"].get_bool()
                                                                               : false;
 
-  GameList::Refresh(invalidate_cache);
+  GameList::ScanDirectoryList dirs;
+  {
+    const auto settings_lock = Core::GetSettingsLock();
+    dirs = GameList::GetScanDirectoryList(*Core::GetBaseSettingsLayer());
+  }
+  GameList::Refresh(dirs, invalidate_cache);
 
   auto lock = GameList::GetLock();
   const size_t count = GameList::GetEntries().size();
@@ -5138,7 +5195,7 @@ static ToolResult HandleGetShaderChain([[maybe_unused]] const JsonValue& args)
   if (!si)
     return ToolResult::Error(MCP_ERR_SYSTEM_NOT_RUNNING,"Settings interface not available");
 
-  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION;
+  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION_NAME;
   const bool enabled = PostProcessing::Config::IsEnabled(*si, section);
   const u32 stage_count = PostProcessing::Config::GetStageCount(*si, section);
 
@@ -5178,7 +5235,7 @@ static ToolResult HandleAddShader(const JsonValue& args)
   if (!si)
     return ToolResult::Error(MCP_ERR_SYSTEM_NOT_RUNNING,"Settings interface not available");
 
-  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION;
+  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION_NAME;
 
   Error error;
   if (!PostProcessing::Config::AddStage(*si, section, shader_name, &error))
@@ -5211,7 +5268,7 @@ static ToolResult HandleRemoveShader(const JsonValue& args)
   if (!si)
     return ToolResult::Error(MCP_ERR_SYSTEM_NOT_RUNNING,"Settings interface not available");
 
-  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION;
+  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION_NAME;
   const u32 stage_count = PostProcessing::Config::GetStageCount(*si, section);
 
   if (index >= stage_count)
@@ -5246,7 +5303,7 @@ static ToolResult HandleGetShaderOptions(const JsonValue& args)
   if (!si)
     return ToolResult::Error(MCP_ERR_SYSTEM_NOT_RUNNING,"Settings interface not available");
 
-  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION;
+  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION_NAME;
   const u32 stage_count = PostProcessing::Config::GetStageCount(*si, section);
 
   if (index >= stage_count)
@@ -5443,7 +5500,7 @@ static ToolResult HandleSetShaderOption(const JsonValue& args)
   if (!si)
     return ToolResult::Error(MCP_ERR_SYSTEM_NOT_RUNNING,"Settings interface not available");
 
-  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION;
+  const char* section = PostProcessing::Config::DISPLAY_CHAIN_SECTION_NAME;
   const u32 stage_count = PostProcessing::Config::GetStageCount(*si, section);
 
   if (index >= stage_count)
@@ -6105,7 +6162,8 @@ static ToolResult HandleGetAchievementsDetails([[maybe_unused]] const JsonValue&
 
     auto lock = Achievements::GetLock();
     w.KeyString("user_badge_path", Achievements::GetLoggedInUserIconURL());
-    w.KeyString("points_summary", std::string(Achievements::GetLoggedInUserPointsSummary()));
+    const auto [points, casual_points] = Achievements::GetLoggedInUserPoints();
+    w.KeyString("points_summary", fmt::format("Score: {} ({} casual)", points, casual_points));
   }
 
   w.KeyBool("has_active_game", Achievements::HasActiveGame());
@@ -6176,14 +6234,14 @@ static ToolResult HandleGetDiscInfo([[maybe_unused]] const JsonValue& args)
 
   w.KeyString("media_path", CDROM::GetMediaPath());
   w.KeyString("disc_region", Settings::GetDiscRegionName(CDROM::GetDiscRegion()));
-  w.KeyBool("is_ps1_disc", CDROM::IsMediaPS1Disc());
-  w.KeyBool("is_audio_cd", CDROM::IsMediaAudioCD());
+  w.KeyBool("is_ps1_disc", IsMediaPS1Disc());
+  w.KeyBool("is_audio_cd", IsMediaAudioCD());
   w.KeyUint("track_count", media->GetTrackCount());
 
-  if (System::HasMediaSubImages())
+  if (media->HasSubImages())
   {
-    w.KeyUint("sub_image_count", System::GetMediaSubImageCount());
-    w.KeyUint("current_sub_image", System::GetMediaSubImageIndex());
+    w.KeyUint("sub_image_count", media->GetSubImageCount());
+    w.KeyUint("current_sub_image", media->GetCurrentSubImage());
   }
 
   w.Key("tracks");
@@ -6383,7 +6441,7 @@ static ToolResult HandleReadVramRegion(const JsonValue& args)
   const u32 height = static_cast<u32>(args["height"].get_int());
 
   static constexpr u32 VW = VRAM_WIDTH;
-  static constexpr u32 VH = VRAM_HEIGHT;
+  const u32 VH = GPU::GetVRAMHeight();
 
   if (width == 0 || height == 0)
     return ToolResult::Error(JSONRPC_INVALID_PARAMS, "width and height must be greater than 0");
@@ -6485,7 +6543,7 @@ static ToolResult HandleWriteVramRegion(const JsonValue& args)
   const u32 height = static_cast<u32>(args["height"].get_int());
 
   static constexpr u32 VW = VRAM_WIDTH;
-  static constexpr u32 VH = VRAM_HEIGHT;
+  const u32 VH = GPU::GetVRAMHeight();
 
   if (width == 0 || height == 0)
     return ToolResult::Error(JSONRPC_INVALID_PARAMS, "width and height must be greater than 0");
@@ -7906,7 +7964,7 @@ void MCPServer::ClientSocket::ProcessJsonRpc(const std::string& json_body)
 {"name":"get_gpu_state","description":"Get GPU state. aspect='registers' (default): GPUSTAT, display resolution, interlace mode. aspect='draw': texture page, semi-transparency, dithering, draw area. aspect='stats': rendered resolution, refresh frequencies, aspect ratio. aspect='crtc': beam position, horizontal/vertical timing, display rects. aspect='all': everything. Returns: JSON object with fields specific to the requested aspect.","inputSchema":{"type":"object","properties":{"aspect":{"type":"string","enum":["registers","draw","stats","crtc","all"],"default":"registers","description":"Which aspect of GPU state to return"}}},"title":"Get GPU State","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"get_spu_state","description":"Get SPU state. detail='basic' (default): control/status registers, main volume, CD volume. detail='voices': per-voice state (volume, pitch, ADSR, addresses) for all 24 voices (or specific voice). detail='reverb': reverb configuration (all 32 reverb registers, work area, volumes). Returns: JSON object with fields specific to the requested detail level.","inputSchema":{"type":"object","properties":{"detail":{"type":"string","enum":["basic","voices","reverb"],"default":"basic","description":"Detail level"},"voice":{"type":"integer","minimum":0,"maximum":23,"description":"Optional voice index (0-23) for voices detail"}}},"title":"Get SPU State","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"get_cdrom_state","description":"Get CD-ROM state. detail='basic' (default): disc inserted, region, current track, seek position, drive state. detail='extended': adds precise LBA position, MSF time, full track layout, sub-Q channel data, total disc size. Returns: JSON object with has_media, disc_region, current_lba, track_count, and more depending on detail level.","inputSchema":{"type":"object","properties":{"detail":{"type":"string","enum":["basic","extended"],"default":"basic","description":"Detail level"}}},"title":"Get CDROM State","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-{"name":"dump_vram","description":"Dump the entire 1024x512 16-bit VRAM to a file (PNG or raw binary). If path is omitted, saves to a temp file. Returns: {path, format, size}.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path to save to (optional, auto-generated if omitted)"},"format":{"type":"string","enum":["png","bin"],"default":"png","description":"Output format: 'png' (RGBA8 PNG image) or 'bin' (raw 16-bit VRAM data)"}}},"title":"Dump VRAM","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
+{"name":"dump_vram","description":"Dump the entire 16-bit VRAM (1024x512, or 1024x1024 with 2MB VRAM) to a file (PNG or raw binary). If path is omitted, saves to a temp file. Returns: {path, format, size}.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path to save to (optional, auto-generated if omitted)"},"format":{"type":"string","enum":["png","bin"],"default":"png","description":"Output format: 'png' (RGBA8 PNG image) or 'bin' (raw 16-bit VRAM data)"}}},"title":"Dump VRAM","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
 {"name":"dump_spu_ram","description":"Dump the entire 512KB SPU RAM to a file. If path is omitted, saves to a temp file. Returns: {path, size}.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path to save to (optional, auto-generated if omitted)"}}},"title":"Dump SPU RAM","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
 {"name":"get_status","description":"Get system status. detail='basic' (default): state, title, serial, frame number, tick counter (works when no game loaded). detail='full': adds game_path, region, speed, FPS, taints, latency, session time, boot mode. Returns: JSON object with state ('running'/'paused'/'shutdown'), game_serial, game_title, frame_number, and more depending on detail level.","inputSchema":{"type":"object","properties":{"detail":{"type":"string","enum":["basic","full"],"default":"basic","description":"Detail level"}}},"title":"Get Status","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"reset","description":"Reset the running system","inputSchema":{"type":"object","properties":{}},"title":"Reset","annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}},
@@ -7974,8 +8032,8 @@ void MCPServer::ClientSocket::ProcessJsonRpc(const std::string& json_body)
 {"name":"list_disc_files","description":"List files and directories on the game disc ISO9660 filesystem. Returns: {path, entries: [{name, is_directory, size, lba, sectors}], count}.","inputSchema":{"type":"object","properties":{"path":{"type":"string","default":"/","description":"Directory path to list (default: root)"},"recursive":{"type":"boolean","default":false,"description":"Recursively list subdirectories"}}},"title":"List Disc Files","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"read_disc_file","description":"Read a file from the game disc ISO9660 filesystem and save it to a temporary file. Max file size: 700MB. Returns: {path, size, output_path}.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path on the disc (e.g. '/PSX.EXE', '/DATA/INGS.BIN')"}},"required":["path"]},"title":"Read Disc File","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
 {"name":"read_disc_sectors","description":"Read raw CD-ROM sectors by LBA (2352 bytes each) and save to a temporary file. Max 4096 sectors per call (~9.4MB). Returns: {lba, count, size, output_path}.","inputSchema":{"type":"object","properties":{"lba":{"type":"integer","description":"Starting logical block address"},"count":{"type":"integer","default":1,"description":"Number of sectors to read (max 4096)"}},"required":["lba"]},"title":"Read Disc Sectors","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
-{"name":"read_vram_region","description":"Read a rectangular region of PS1 VRAM (1024x512, 16-bit) and save to a temporary file. Format: png (visual) or raw (u16 pixels for analysis). Returns: {x, y, width, height, format, output_path}.","inputSchema":{"type":"object","properties":{"x":{"type":"integer","description":"Left edge (0-1023)"},"y":{"type":"integer","description":"Top edge (0-511)"},"width":{"type":"integer","description":"Width in pixels"},"height":{"type":"integer","description":"Height in pixels"},"format":{"type":"string","enum":["png","raw"],"default":"png","description":"Output format: png (RGBA8) or raw (u16 1555 ABGR)"}},"required":["x","y","width","height"]},"title":"Read VRAM Region","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
-{"name":"write_vram_region","description":"Write raw u16 pixel data from a file into a VRAM region. Returns: {x, y, width, height, status: 'written'}.","inputSchema":{"type":"object","properties":{"x":{"type":"integer","description":"Left edge (0-1023)"},"y":{"type":"integer","description":"Top edge (0-511)"},"width":{"type":"integer","description":"Width in pixels"},"height":{"type":"integer","description":"Height in pixels"},"input_path":{"type":"string","description":"Path to raw u16 pixel data file (must be width*height*2 bytes)"},"format":{"type":"string","enum":["raw"],"default":"raw","description":"Input format (currently only raw supported)"}},"required":["x","y","width","height","input_path"]},"title":"Write VRAM Region","annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}},
+{"name":"read_vram_region","description":"Read a rectangular region of PS1 VRAM (16-bit, 1024x512, or 1024x1024 with 2MB VRAM) and save to a temporary file. Format: png (visual) or raw (u16 pixels for analysis). Returns: {x, y, width, height, format, output_path}.","inputSchema":{"type":"object","properties":{"x":{"type":"integer","description":"Left edge (0-1023)"},"y":{"type":"integer","description":"Top edge (0-511, or 0-1023 with 2MB VRAM)"},"width":{"type":"integer","description":"Width in pixels"},"height":{"type":"integer","description":"Height in pixels"},"format":{"type":"string","enum":["png","raw"],"default":"png","description":"Output format: png (RGBA8) or raw (u16 1555 ABGR)"}},"required":["x","y","width","height"]},"title":"Read VRAM Region","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
+{"name":"write_vram_region","description":"Write raw u16 pixel data from a file into a VRAM region. Returns: {x, y, width, height, status: 'written'}.","inputSchema":{"type":"object","properties":{"x":{"type":"integer","description":"Left edge (0-1023)"},"y":{"type":"integer","description":"Top edge (0-511, or 0-1023 with 2MB VRAM)"},"width":{"type":"integer","description":"Width in pixels"},"height":{"type":"integer","description":"Height in pixels"},"input_path":{"type":"string","description":"Path to raw u16 pixel data file (must be width*height*2 bytes)"},"format":{"type":"string","enum":["raw"],"default":"raw","description":"Input format (currently only raw supported)"}},"required":["x","y","width","height","input_path"]},"title":"Write VRAM Region","annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}},
 {"name":"snapshot_memory","description":"Take a snapshot of PS1 RAM for later comparison. Workflow: 1) snapshot_memory, 2) let the game run or perform actions, 3) diff_memory to see what changed. Returns: {address, physical_address, size}.","inputSchema":{"type":"object","properties":{"address":{"type":"string","default":"0x80000000","description":"Start address (hex string, default: start of RAM)"},"size":{"type":"integer","description":"Number of bytes to snapshot (default: entire RAM from address)"}}},"title":"Snapshot Memory","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"diff_memory","description":"Compare current PS1 RAM with the last snapshot from snapshot_memory. Must call snapshot_memory first. Returns: {address, size, changes: [{offset, address, old_value, new_value}], total_changes, truncated} (max 500 changes shown).","inputSchema":{"type":"object","properties":{}},"title":"Diff Memory","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"find_free_ram","description":"Scan PS1 RAM for contiguous zero-byte regions, sorted by size descending. Useful for finding free space to inject custom code or data. Returns: {min_size, count, regions: [{address, size}]} (max 50 regions).","inputSchema":{"type":"object","properties":{"min_size":{"type":"integer","default":256,"description":"Minimum contiguous zero bytes to report"},"start":{"type":"string","default":"0x80010000","description":"Scan start address (hex string)"},"end":{"type":"string","description":"Scan end address (hex string, default: end of RAM)"}}},"title":"Find Free RAM","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
@@ -7984,7 +8042,7 @@ void MCPServer::ClientSocket::ProcessJsonRpc(const std::string& json_body)
 {"name":"memory_scan","description":"Iterative memory scanner (cheat search). Workflow: start to find initial matches, refine to narrow down, results to read matches, reset to clear. For one-shot pattern search use search_memory instead. Returns: For start/refine: {status, result_count}. For results: {total_results, offset, count, results: [{address, value, last_value, first_value, value_changed}]}. For reset: {status, result_count: 0}.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","refine","results","reset"],"description":"Action to perform"},"value":{"description":"Value to search for (for start/refine)"},"size":{"type":"string","enum":["byte","halfword","word"],"default":"word","description":"Memory access size (for start)"},"operator":{"type":"string","enum":["equal","not_equal","less_than","less_equal","greater_than","greater_equal","any","changed","decreased","increased","less_than_last","less_equal_last","greater_than_last","greater_equal_last","not_equal_last","equal_last"],"description":"Comparison operator (for start/refine)"},"signed":{"type":"boolean","default":false,"description":"Treat values as signed (for start)"},"start":{"type":"string","description":"Start address hex (for start)"},"end":{"type":"string","description":"End address hex (for start)"},"offset":{"type":"integer","default":0,"description":"Result offset (for results)"},"count":{"type":"integer","default":100,"description":"Number of results (for results)"}},"required":["action"]},"title":"Memory Scan","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
 )json" R"json(
 {"name":"memory_watch","description":"Manage memory address watches. Actions: add (create watch), remove (delete watch by address), list (show all watches with current values). Returns: For add: {status, address, size, freeze, total_watches}. For remove: {status, address, total_watches}. For list: {count, watches: [{description, address, value, size, is_signed, freeze, changed}]}.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["add","remove","list"],"description":"Action to perform"},"address":{"description":"Memory address (for add/remove)"},"size":{"type":"string","enum":["byte","halfword","word"],"default":"word","description":"Access size (for add)"},"description":{"type":"string","description":"Watch description (for add)"},"signed":{"type":"boolean","default":false,"description":"Treat as signed (for add)"},"freeze":{"type":"boolean","default":false,"description":"Freeze value (for add)"}},"required":["action"]},"title":"Memory Watch","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
-{"name":"vram_watch","description":"Manage VRAM write watchpoints. Actions: add (set watchpoint on VRAM region), remove (delete by ID), list (show all), last_hit (get PC and coords of last hit). Returns: For add: {id, x, y, width, height}. For remove: {status, id}. For list: {watches: [{id, x, y, width, height}]}. For last_hit: {pc, x, y, width, height, regs: {...}, stack: [...]}.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["add","remove","list","last_hit"],"description":"Action to perform"},"x":{"type":"integer","minimum":0,"maximum":1023,"description":"Left edge (for add)"},"y":{"type":"integer","minimum":0,"maximum":511,"description":"Top edge (for add)"},"width":{"type":"integer","minimum":1,"maximum":1024,"description":"Width (for add)"},"height":{"type":"integer","minimum":1,"maximum":512,"description":"Height (for add)"},"id":{"type":"integer","description":"Watchpoint ID (for remove)"}},"required":["action"]},"title":"VRAM Watch","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
+{"name":"vram_watch","description":"Manage VRAM write watchpoints. Actions: add (set watchpoint on VRAM region), remove (delete by ID), list (show all), last_hit (get PC and coords of last hit). Returns: For add: {id, x, y, width, height}. For remove: {status, id}. For list: {watches: [{id, x, y, width, height}]}. For last_hit: {pc, x, y, width, height, regs: {...}, stack: [...]}.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["add","remove","list","last_hit"],"description":"Action to perform"},"x":{"type":"integer","minimum":0,"maximum":1023,"description":"Left edge (for add)"},"y":{"type":"integer","minimum":0,"maximum":1023,"description":"Top edge (for add)"},"width":{"type":"integer","minimum":1,"maximum":1024,"description":"Width (for add)"},"height":{"type":"integer","minimum":1,"maximum":1024,"description":"Height (for add)"},"id":{"type":"integer","description":"Watchpoint ID (for remove)"}},"required":["action"]},"title":"VRAM Watch","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
 {"name":"capture","description":"Control video/audio capture recording. Actions: start (begin recording), stop (end recording), status (check if capturing). Returns: For start: {status, path, capturing_audio, capturing_video}. For stop: {status}. For status: {active, path?, video_width?, video_height?, video_fps?, elapsed_time_seconds?}.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"],"description":"Action to perform"},"path":{"type":"string","description":"Output file path (for start, optional)"}},"required":["action"]},"title":"Capture","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
 {"name":"trace","description":"Control CPU instruction trace logging. Actions: start (begin logging), stop (end logging), status (check if tracing). Warning: generates massive output. Returns: {success?, tracing: bool}.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"],"description":"Action to perform"}},"required":["action"]},"title":"Trace","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
 {"name":"gpu_dump","description":"Control GPU command dump recording. Actions: start (begin recording), stop (end recording). Returns: {success, num_frames?}.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop"],"description":"Action to perform"},"path":{"type":"string","description":"Output file path (for start, optional)"},"num_frames":{"type":"integer","default":1,"description":"Frames to capture (for start)"}},"required":["action"]},"title":"GPU Dump","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
@@ -8488,7 +8546,7 @@ void MCPServer::ClientSocket::ProcessJsonRpc(const std::string& json_body)
       const ControllerType type = g_settings.controller_types[0];
       if (type != ControllerType::None)
       {
-        const Controller::ControllerInfo& info = Controller::GetControllerInfo(type);
+        const ControllerInfo& info = Controller::GetControllerInfo(type);
         for (const auto& binding : info.bindings)
         {
           const std::string_view name(binding.name);
